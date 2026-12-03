@@ -1,0 +1,33 @@
+{
+  "takeout_dir": "~/Work/GoogleTakeout",
+  "dest_dir": "~/Work/Output",
+  "onedrive_dir": "~/Library/CloudStorage/OneDrive/Pictures",
+  "timezone": "",
+  "exiftool": "exiftool",
+
+  "include_videos": true,
+  "duplicate_rule": "name_content",
+  "album_priority": true,
+  "multi_album": "keep_all",
+  "cross_folder_match": true,
+  "title_match": true,
+
+  "dl_photo_wait": 10,
+  "dl_video_wait": 300,
+  "dl_retry": true,
+  "dl_pause": 5,
+
+  "sort_mode": "both",
+  "clash": "copy_prefix",
+
+  "date_chain": "full",
+  "skip_zero_gps": true,
+  "fix_extensions": true,
+
+  "od_match": "picture",
+  "od_loose": true,
+  "od_copy": "copy",
+  "od_mark": true,
+
+  "review_map": {}
+}

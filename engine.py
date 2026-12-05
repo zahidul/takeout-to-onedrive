@@ -340,19 +340,27 @@ def plan(cfg, RUN):
     vids = sum(1 for i in items if i['kind'] == 'video')
     summary = dict(type='summary', step='plan', mode='run' if RUN else 'dry-run', files_found=len(inv), keep=len(items), videos=vids,
                    folders=len({i['folder'] for i in items}), duplicates=len(dups), missing=len(missing), no_json=nodate,
-                   paired_by_title=titled, left=len(ignored), flags={k: len(v) for k, v in flags.items()})
-    wcsv(REP, 'plan.csv', ['action', 'takeout file', 'folder', 'name', 'json', 'why'],
+                   paired_by_title=titled, left=len(ignored), flags={k: len(v) for k, v in flags.items()},
+                   total_files=len(items) + len(dups) + len(ignored), in_year=sum(1 for i in items if ispf(i['folder'])))
+    wcsv(REP, 'Plan-files.csv', ['action', 'takeout file', 'folder', 'name', 'json', 'why'],
          [['keep', os.path.relpath(i['src'], SRC), i['folder'], i['name'], os.path.relpath(i['json'], SRC) if i['json'] else '(none: dated from name or camera)', i['why']] for i in items] +
          [['not copied', os.path.relpath(e['path'], SRC), e['folder'], e['name'], '', f"{why}; kept: {os.path.relpath(k, SRC) if k else ''}"] for e, why, k in dups] +
          [['missing', os.path.relpath(m['json'], SRC), m['folder'], m['title'], m['url'], 'Google did not export this photo'] for m in missing])
-    wcsv(REP, 'flags.csv', ['flag', 'item'], [[k, i] for k, v in flags.items() for i in v])
-    wcsv(REP, 'left-in-place.csv', ['file', 'why'], [[os.path.relpath(p, SRC), w] for p, w in ignored])
+    wcsv(REP, 'Plan-flags.csv', ['flag', 'item'], [[k, i] for k, v in flags.items() for i in v])
+    wcsv(REP, 'Plan-left-in-place.csv', ['file', 'why'], [[os.path.relpath(p, SRC), w] for p, w in ignored])
     if RUN:
         old = load_state(REP)
         if old and any(i.get('copied') for i in old['items']):
             emit(type='error', message='Output already has files from an earlier run. Choose a new result folder to plan again.'); return
         save_state(REP, dict(version=2, cfg=cfg, items=items, dups=[[e['path'], why, k] for e, why, k in dups], missing=missing, done={'plan': True}))
     emit(**summary)
+
+def action_log(rep, name, header):
+    """Open an Action- log for appending; write its header the first time."""
+    p = os.path.join(rep, name); new = not os.path.exists(p) or os.path.getsize(p) == 0
+    f = open(p, 'a', newline='', encoding='utf-8'); w = csv.writer(f)
+    if new: w.writerow(header)
+    return f, w
 
 # ============================ 2 · download ============================
 def jpeg_complete(p):
@@ -398,7 +406,7 @@ def download(cfg, RUN):
         emit(**summary); return
     from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
     STAGE = os.path.join(DST, '.downloads'); PROFILE = os.path.expanduser('~/.takeout-onedrive/browser-profile')
-    log = open(os.path.join(REP, 'download-log.csv'), 'a', newline='', encoding='utf-8'); lw = csv.writer(log)
+    log, lw = action_log(REP, 'Action-download-log.csv', ['folder', 'file', 'link', 'result', 'detail', 'time'])
     done = failed = retried = 0
     with sync_playwright() as p:
         opts = dict(headless=False, accept_downloads=True, viewport=None,
@@ -454,7 +462,7 @@ def download(cfg, RUN):
     st['done']['download'] = True; save_state(REP, st)
     summary.update(downloaded=done, failed=failed, retried=retried); emit(**summary)
 
-# ============================ 3 · sort ============================
+# ============================ 3 · move (year folders into albums) ============================
 SEQ = re.compile(r'^([A-Za-z]+_?)(\d{4,5})(?:\(\d+\))?\.[A-Za-z0-9]+$')
 def when(n):
     m = FULL.search(n)
@@ -466,7 +474,7 @@ def when(n):
 def sort(cfg, RUN):
     SRC, DST, REP, OUT = paths(cfg); st = need_state(REP, 'sort')
     if not st: return
-    mode = cfg.get('sort_mode', 'both')
+    mode = cfg.get('move_mode', cfg.get('sort_mode', 'both'))
     items = st['items']
     albums = collections.defaultdict(list)
     for i in items:
@@ -515,12 +523,14 @@ def sort(cfg, RUN):
             if RUN: i['folder'] = res[0]; i['sorted'] = res[1]
             moved += 1
         else: rows.append([i['folder'], n, '', 'stays', ''])
-    wcsv(REP, 'sorted.csv', ['year folder', 'file', 'album', 'confidence', 'why'], rows)
+    wcsv(REP, 'Plan-move.csv', ['year folder', 'file', 'album', 'confidence', 'why'], rows)
     left = [r for r in rows if r[3] == 'stays']
     wa = sum(1 for r in left if re.match(r'^IMG-\d{8}-WA', r[1], re.I))
     if RUN: st['done']['sort'] = True; save_state(REP, st)
-    emit(type='summary', step='sort', mode='run' if RUN else 'dry-run', sorted=moved,
-         high=sum(1 for r in rows if r[3] == 'high'), medium=sum(1 for r in rows if r[3] == 'medium'), stays=len(left), whatsapp=wa)
+    total_moved = sum(1 for i in items if i.get('sorted')) + (0 if RUN else moved)   # includes moves from an earlier run
+    emit(type='summary', step='move', mode='run' if RUN else 'dry-run', sorted=total_moved,
+         high=sum(1 for r in rows if r[3] == 'high'), medium=sum(1 for r in rows if r[3] == 'medium'), stays=len(left), whatsapp=wa,
+         year_total=total_moved + len(left))
 
 # ============================ 3 · copy ============================
 def copy(cfg, RUN):
@@ -549,13 +559,13 @@ def copy(cfg, RUN):
     for d in st['dups']: notc.append([os.path.relpath(d[0], SRC), d[1], os.path.relpath(d[2], SRC) if d[2] else ''])
     for m in st['missing']:
         if not m['done']: notc.append([os.path.relpath(m['json'], SRC), 'Google did not export it' + (f" (download failed: {m['error']})" if m.get('error') else ''), m.get('url', '')])
-    wcsv(REP, 'not-copied.csv', ['file', 'why', 'kept copy / link'], notc)
+    wcsv(REP, 'Plan-not-copied.csv', ['file', 'why', 'kept copy / link'], notc)
     total = sum(i['size'] for i, _ in plan if not i.get('copied'))
     summary = dict(type='summary', step='copy', mode='run' if RUN else 'dry-run', to_copy=len([1 for i, _ in plan if not i.get('copied')]),
-                   bytes=total, not_copied=len(notc), folders=len({r.split(os.sep)[0] for _, r in plan}))
+                   bytes=total, not_copied=len(notc), folders=len({r.split(os.sep)[0] for _, r in plan}), keep=len(items))
     if not RUN: emit(**summary); return
     emit(type='phase', name='Copying and checking', total=len(plan))
-    log = open(os.path.join(REP, 'copy-log.csv'), 'a', newline='', encoding='utf-8'); lw = csv.writer(log)
+    log, lw = action_log(REP, 'Action-copy-log.csv', ['result', 'takeout file', 'copied to', 'sha1 / error', 'time'])
     done = 0; moved = 0; errors = 0; last = 0
     for n, (i, rel) in enumerate(plan, 1):
         if i.get('copied'): continue
@@ -590,11 +600,11 @@ def fixdates(cfg, RUN):
     items = [i for i in st['items'] if i.get('copied')]
     todo = [i for i in items if not i.get('fixed')]
     nojson = sum(1 for i in todo if not i['json']); vids = sum(1 for i in todo if i['kind'] == 'video')
-    summary = dict(type='summary', step='fixdates', mode='run' if RUN else 'dry-run', todo=len(todo), from_json=len(todo) - nojson, no_json=nojson, videos=vids)
+    summary = dict(type='summary', step='fixdates', mode='run' if RUN else 'dry-run', todo=len(todo), from_json=len(todo) - nojson, no_json=nojson, videos=vids, copied=len(items))
     if not RUN or not todo:
         if not todo: summary['nothing_to_do'] = True
         emit(**summary); return
-    log = open(os.path.join(REP, 'dates-log.csv'), 'a', newline='', encoding='utf-8'); lw = csv.writer(log)
+    log, lw = action_log(REP, 'Action-dates-log.csv', ['file', 'date source', 'time'])
     et = ExifTool(ET, tz_name(cfg))
     errors = renamed = sidecars = 0; src_count = collections.Counter(); last = 0
     emit(type='phase', name='Writing dates into the files', total=len(todo))
@@ -657,7 +667,7 @@ def fixdates(cfg, RUN):
     finally:
         et.close()
     st['done']['fixdates'] = True; save_state(REP, st)
-    wcsv(REP, 'dates.csv', ['file', 'date source'], [[i['out'], i.get('date_source', '')] for i in items])
+    wcsv(REP, 'Action-dates.csv', ['file', 'date source'], [[i['out'], i.get('date_source', '')] for i in items])
     summary.update(errors=errors, renamed=renamed, sidecars=sidecars, sources=dict(src_count), sample_checked=checked, sample_correct=good)
     emit(**summary)
 
@@ -694,7 +704,7 @@ def onedrive(cfg, RUN):
             same = (hit[1] in (i['size'], outsz)) if mode == 'picture' else abs(hit[1] - outsz) <= 20 * 1024
             rows.append([folder, n, target, f'already there ({where})' if same else f'same name, different file ({where}): not replaced'])
         res[folder] = ('same' if not missing else 'sync', target, missing)
-    wcsv(REP, 'onedrive.csv', ['Output folder', 'file', 'OneDrive folder', 'result'], rows)
+    wcsv(REP, 'Plan-onedrive.csv', ['Output folder', 'file', 'OneDrive folder', 'result'], rows)
     tocopy = sum(len(r[2]) for r in res.values() if r[0] == 'sync')
     summary = dict(type='summary', step='onedrive', mode='run' if RUN else 'dry-run', same=sum(1 for r in res.values() if r[0] == 'same'),
                    sync=sum(1 for r in res.values() if r[0] == 'sync'), nomatch=sum(1 for r in res.values() if r[0] == 'nomatch'),
@@ -702,7 +712,7 @@ def onedrive(cfg, RUN):
                    od_only=len([k for k in odf if k not in {r[1] for r in res.values() if r[1]}]), loose=len(root))
     if not RUN: emit(**summary); return
     how = cfg.get('od_copy', 'copy'); mark = cfg.get('od_mark', True) and how == 'copy'
-    log = open(os.path.join(REP, 'onedrive-log.csv'), 'a', newline='', encoding='utf-8'); lw = csv.writer(log)
+    log, lw = action_log(REP, 'Action-onedrive-log.csv', ['result', 'from', 'to', 'time', 'error'])
     emit(type='phase', name='Copying to OneDrive' if how == 'copy' else 'Preparing ToCopy', total=tocopy)
     n = copied = failed = 0
     for folder, (kind, target, missing) in sorted(res.items()):
@@ -717,7 +727,7 @@ def onedrive(cfg, RUN):
                 if os.path.getsize(dst) != os.path.getsize(cur): raise Exception('size differs after copy')
                 copied += 1; lw.writerow(['copied', cur, dst, time.strftime('%F %T')])
             except FileExistsError: lw.writerow(['already there, not replaced', cur, dst, time.strftime('%F %T')])
-            except Exception as ex: ok = False; failed += 1; lw.writerow(['FAILED', cur, dst, str(ex), time.strftime('%F %T')])
+            except Exception as ex: ok = False; failed += 1; lw.writerow(['FAILED', cur, dst, time.strftime('%F %T'), str(ex)])
             emit(type='progress', done=n, total=tocopy)
         if mark and kind in ('same', 'sync') and ok:
             pre = 'Same-' if kind == 'same' else 'Synced-'; cur = renames.get(folder, folder)
@@ -747,14 +757,14 @@ def review(cfg, RUN):
             day = d.strftime('%Y-%m-%d') if d else 'no date'
         groups[day].append(i)
     if RUN and cfg.get('review_map'):
-        log = open(os.path.join(REP, 'review-log.csv'), 'a', newline='', encoding='utf-8'); lw = csv.writer(log); moved = 0
+        log, lw = action_log(REP, 'Action-review-log.csv', ['result', 'from', 'to', 'time']); moved = 0
         for day, name in cfg['review_map'].items():
             name = name.strip().replace('/', '-')
             if not name or day not in groups: continue
             for i in groups[day]:
                 f = i['out'].split('/')[0]; cur = os.path.join(OUT, renames.get(f, f), os.path.basename(i['out']))
                 dst = os.path.join(OUT, name, os.path.basename(i['out']))
-                if os.path.exists(dst): lw.writerow(['skipped (name taken)', cur, dst]); continue
+                if os.path.exists(dst): lw.writerow(['skipped (name taken)', cur, dst, time.strftime('%F %T')]); continue
                 os.makedirs(os.path.dirname(dst), exist_ok=True); os.rename(cur, dst)
                 i['out'] = f'{name}/{os.path.basename(dst)}'; i.pop('out_now', None); moved += 1; lw.writerow(['moved', cur, dst, time.strftime('%F %T')])
         save_state(REP, st); emit(type='summary', step='review', mode='run', moved=moved); return
@@ -767,7 +777,7 @@ def review(cfg, RUN):
     emit(type='summary', step='review', mode='dry-run', groups=out, files=len(left),
          whatsapp=sum(1 for i in left if re.match(r'^IMG-\d{8}-WA', os.path.basename(i['out']), re.I)))
 
-STEPS = {'plan': plan, 'download': download, 'sort': sort, 'copy': copy, 'fixdates': fixdates, 'onedrive': onedrive, 'review': review}
+STEPS = {'plan': plan, 'download': download, 'move': sort, 'sort': sort, 'copy': copy, 'fixdates': fixdates, 'onedrive': onedrive, 'review': review}
 
 if __name__ == '__main__':
     try:

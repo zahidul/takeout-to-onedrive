@@ -17,7 +17,7 @@
   "dl_retry": true,
   "dl_pause": 5,
 
-  "sort_mode": "both",
+  "move_mode": "both",
   "clash": "copy_prefix",
 
   "date_chain": "full",

@@ -190,7 +190,7 @@ section[data-view=done] .figs,section[data-view=done] .phases,section[data-view=
         <p class="status" id="setupStatus"></p>
       </div>
       <div class="note"><h3>How to run</h3>
-        <p class="help">Check the options on each page first, then press Run all. It runs Plan, Download, Sort &amp; Copy, Fix Date and OneDrive one after another and stops only for your Google login. No dry runs; everything is in Report when it finishes. Nothing is deleted.</p>
+        <p class="help">Check the options on each page first, then press Run all. It runs Plan, Download, Move &amp; Copy, Fix Date and OneDrive one after another and stops only for your Google login. No dry runs; everything is in Report when it finishes. Nothing is deleted.</p>
         <div class="btns"><a class="btnlink" href="#plan">Review all options</a><button type="button" class="primary" id="runAll">Run all steps</button><button type="button" id="runAllStop" hidden>Stop</button></div>
         <p class="status" id="runAllStatus"></p>
       </div>
@@ -200,7 +200,7 @@ section[data-view=done] .figs,section[data-view=done] .phases,section[data-view=
 
 <section data-view="plan"></section>
 <section data-view="download"></section>
-<section data-view="sortcopy"></section>
+<section data-view="movecopy"></section>
 <section data-view="fixdates"></section>
 <section data-view="onedrive"></section>
 <section data-view="review"></section>
@@ -228,7 +228,7 @@ section[data-view=done] .figs,section[data-view=done] .phases,section[data-view=
       <section id="g-trouble"><h2>Troubleshooting</h2><ul>
         <li><b>“Run step 1 · Plan first”:</b> each step works from the saved plan. Run Plan (not just a dry run) first.</li>
         <li><b>“Output already has files”:</b> Plan won’t re-plan over copied files. Choose a new Result folder to start again.</li>
-        <li><b>A download keeps failing:</b> it’s listed in Report/download-log.csv with its link. Open the link while logged in, press Shift+D, and put the file in Output yourself.</li>
+        <li><b>A download keeps failing:</b> it’s listed in Report/Action-download-log.csv with its link. Open the link while logged in, press Shift+D, and put the file in Output yourself.</li>
         <li><b>The page says it can’t run:</b> it was opened on its own. Close it and double-click start.command; the app works only through the page it opens.</li><li><b>Python or ExifTool not found:</b> run start.command again; it installs them. To install by hand: <code>brew install python exiftool</code>.</li>
         <li><b>OneDrive folder not found:</b> on a Mac it’s usually <code>~/Library/CloudStorage/OneDrive/Pictures</code> (the folder name can include your account type, such as OneDrive-Personal). Make sure the OneDrive app is signed in.</li></ul></section>
     </div>
@@ -577,19 +577,27 @@ def plan(cfg, RUN):
     vids = sum(1 for i in items if i['kind'] == 'video')
     summary = dict(type='summary', step='plan', mode='run' if RUN else 'dry-run', files_found=len(inv), keep=len(items), videos=vids,
                    folders=len({i['folder'] for i in items}), duplicates=len(dups), missing=len(missing), no_json=nodate,
-                   paired_by_title=titled, left=len(ignored), flags={k: len(v) for k, v in flags.items()})
-    wcsv(REP, 'plan.csv', ['action', 'takeout file', 'folder', 'name', 'json', 'why'],
+                   paired_by_title=titled, left=len(ignored), flags={k: len(v) for k, v in flags.items()},
+                   total_files=len(items) + len(dups) + len(ignored), in_year=sum(1 for i in items if ispf(i['folder'])))
+    wcsv(REP, 'Plan-files.csv', ['action', 'takeout file', 'folder', 'name', 'json', 'why'],
          [['keep', os.path.relpath(i['src'], SRC), i['folder'], i['name'], os.path.relpath(i['json'], SRC) if i['json'] else '(none: dated from name or camera)', i['why']] for i in items] +
          [['not copied', os.path.relpath(e['path'], SRC), e['folder'], e['name'], '', f"{why}; kept: {os.path.relpath(k, SRC) if k else ''}"] for e, why, k in dups] +
          [['missing', os.path.relpath(m['json'], SRC), m['folder'], m['title'], m['url'], 'Google did not export this photo'] for m in missing])
-    wcsv(REP, 'flags.csv', ['flag', 'item'], [[k, i] for k, v in flags.items() for i in v])
-    wcsv(REP, 'left-in-place.csv', ['file', 'why'], [[os.path.relpath(p, SRC), w] for p, w in ignored])
+    wcsv(REP, 'Plan-flags.csv', ['flag', 'item'], [[k, i] for k, v in flags.items() for i in v])
+    wcsv(REP, 'Plan-left-in-place.csv', ['file', 'why'], [[os.path.relpath(p, SRC), w] for p, w in ignored])
     if RUN:
         old = load_state(REP)
         if old and any(i.get('copied') for i in old['items']):
             emit(type='error', message='Output already has files from an earlier run. Choose a new result folder to plan again.'); return
         save_state(REP, dict(version=2, cfg=cfg, items=items, dups=[[e['path'], why, k] for e, why, k in dups], missing=missing, done={'plan': True}))
     emit(**summary)
+
+def action_log(rep, name, header):
+    """Open an Action- log for appending; write its header the first time."""
+    p = os.path.join(rep, name); new = not os.path.exists(p) or os.path.getsize(p) == 0
+    f = open(p, 'a', newline='', encoding='utf-8'); w = csv.writer(f)
+    if new: w.writerow(header)
+    return f, w
 
 # ============================ 2 · download ============================
 def jpeg_complete(p):
@@ -635,7 +643,7 @@ def download(cfg, RUN):
         emit(**summary); return
     from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
     STAGE = os.path.join(DST, '.downloads'); PROFILE = os.path.expanduser('~/.takeout-onedrive/browser-profile')
-    log = open(os.path.join(REP, 'download-log.csv'), 'a', newline='', encoding='utf-8'); lw = csv.writer(log)
+    log, lw = action_log(REP, 'Action-download-log.csv', ['folder', 'file', 'link', 'result', 'detail', 'time'])
     done = failed = retried = 0
     with sync_playwright() as p:
         opts = dict(headless=False, accept_downloads=True, viewport=None,
@@ -691,7 +699,7 @@ def download(cfg, RUN):
     st['done']['download'] = True; save_state(REP, st)
     summary.update(downloaded=done, failed=failed, retried=retried); emit(**summary)
 
-# ============================ 3 · sort ============================
+# ============================ 3 · move (year folders into albums) ============================
 SEQ = re.compile(r'^([A-Za-z]+_?)(\d{4,5})(?:\(\d+\))?\.[A-Za-z0-9]+$')
 def when(n):
     m = FULL.search(n)
@@ -703,7 +711,7 @@ def when(n):
 def sort(cfg, RUN):
     SRC, DST, REP, OUT = paths(cfg); st = need_state(REP, 'sort')
     if not st: return
-    mode = cfg.get('sort_mode', 'both')
+    mode = cfg.get('move_mode', cfg.get('sort_mode', 'both'))
     items = st['items']
     albums = collections.defaultdict(list)
     for i in items:
@@ -752,12 +760,14 @@ def sort(cfg, RUN):
             if RUN: i['folder'] = res[0]; i['sorted'] = res[1]
             moved += 1
         else: rows.append([i['folder'], n, '', 'stays', ''])
-    wcsv(REP, 'sorted.csv', ['year folder', 'file', 'album', 'confidence', 'why'], rows)
+    wcsv(REP, 'Plan-move.csv', ['year folder', 'file', 'album', 'confidence', 'why'], rows)
     left = [r for r in rows if r[3] == 'stays']
     wa = sum(1 for r in left if re.match(r'^IMG-\d{8}-WA', r[1], re.I))
     if RUN: st['done']['sort'] = True; save_state(REP, st)
-    emit(type='summary', step='sort', mode='run' if RUN else 'dry-run', sorted=moved,
-         high=sum(1 for r in rows if r[3] == 'high'), medium=sum(1 for r in rows if r[3] == 'medium'), stays=len(left), whatsapp=wa)
+    total_moved = sum(1 for i in items if i.get('sorted')) + (0 if RUN else moved)   # includes moves from an earlier run
+    emit(type='summary', step='move', mode='run' if RUN else 'dry-run', sorted=total_moved,
+         high=sum(1 for r in rows if r[3] == 'high'), medium=sum(1 for r in rows if r[3] == 'medium'), stays=len(left), whatsapp=wa,
+         year_total=total_moved + len(left))
 
 # ============================ 3 · copy ============================
 def copy(cfg, RUN):
@@ -786,13 +796,13 @@ def copy(cfg, RUN):
     for d in st['dups']: notc.append([os.path.relpath(d[0], SRC), d[1], os.path.relpath(d[2], SRC) if d[2] else ''])
     for m in st['missing']:
         if not m['done']: notc.append([os.path.relpath(m['json'], SRC), 'Google did not export it' + (f" (download failed: {m['error']})" if m.get('error') else ''), m.get('url', '')])
-    wcsv(REP, 'not-copied.csv', ['file', 'why', 'kept copy / link'], notc)
+    wcsv(REP, 'Plan-not-copied.csv', ['file', 'why', 'kept copy / link'], notc)
     total = sum(i['size'] for i, _ in plan if not i.get('copied'))
     summary = dict(type='summary', step='copy', mode='run' if RUN else 'dry-run', to_copy=len([1 for i, _ in plan if not i.get('copied')]),
-                   bytes=total, not_copied=len(notc), folders=len({r.split(os.sep)[0] for _, r in plan}))
+                   bytes=total, not_copied=len(notc), folders=len({r.split(os.sep)[0] for _, r in plan}), keep=len(items))
     if not RUN: emit(**summary); return
     emit(type='phase', name='Copying and checking', total=len(plan))
-    log = open(os.path.join(REP, 'copy-log.csv'), 'a', newline='', encoding='utf-8'); lw = csv.writer(log)
+    log, lw = action_log(REP, 'Action-copy-log.csv', ['result', 'takeout file', 'copied to', 'sha1 / error', 'time'])
     done = 0; moved = 0; errors = 0; last = 0
     for n, (i, rel) in enumerate(plan, 1):
         if i.get('copied'): continue
@@ -827,11 +837,11 @@ def fixdates(cfg, RUN):
     items = [i for i in st['items'] if i.get('copied')]
     todo = [i for i in items if not i.get('fixed')]
     nojson = sum(1 for i in todo if not i['json']); vids = sum(1 for i in todo if i['kind'] == 'video')
-    summary = dict(type='summary', step='fixdates', mode='run' if RUN else 'dry-run', todo=len(todo), from_json=len(todo) - nojson, no_json=nojson, videos=vids)
+    summary = dict(type='summary', step='fixdates', mode='run' if RUN else 'dry-run', todo=len(todo), from_json=len(todo) - nojson, no_json=nojson, videos=vids, copied=len(items))
     if not RUN or not todo:
         if not todo: summary['nothing_to_do'] = True
         emit(**summary); return
-    log = open(os.path.join(REP, 'dates-log.csv'), 'a', newline='', encoding='utf-8'); lw = csv.writer(log)
+    log, lw = action_log(REP, 'Action-dates-log.csv', ['file', 'date source', 'time'])
     et = ExifTool(ET, tz_name(cfg))
     errors = renamed = sidecars = 0; src_count = collections.Counter(); last = 0
     emit(type='phase', name='Writing dates into the files', total=len(todo))
@@ -894,7 +904,7 @@ def fixdates(cfg, RUN):
     finally:
         et.close()
     st['done']['fixdates'] = True; save_state(REP, st)
-    wcsv(REP, 'dates.csv', ['file', 'date source'], [[i['out'], i.get('date_source', '')] for i in items])
+    wcsv(REP, 'Action-dates.csv', ['file', 'date source'], [[i['out'], i.get('date_source', '')] for i in items])
     summary.update(errors=errors, renamed=renamed, sidecars=sidecars, sources=dict(src_count), sample_checked=checked, sample_correct=good)
     emit(**summary)
 
@@ -931,7 +941,7 @@ def onedrive(cfg, RUN):
             same = (hit[1] in (i['size'], outsz)) if mode == 'picture' else abs(hit[1] - outsz) <= 20 * 1024
             rows.append([folder, n, target, f'already there ({where})' if same else f'same name, different file ({where}): not replaced'])
         res[folder] = ('same' if not missing else 'sync', target, missing)
-    wcsv(REP, 'onedrive.csv', ['Output folder', 'file', 'OneDrive folder', 'result'], rows)
+    wcsv(REP, 'Plan-onedrive.csv', ['Output folder', 'file', 'OneDrive folder', 'result'], rows)
     tocopy = sum(len(r[2]) for r in res.values() if r[0] == 'sync')
     summary = dict(type='summary', step='onedrive', mode='run' if RUN else 'dry-run', same=sum(1 for r in res.values() if r[0] == 'same'),
                    sync=sum(1 for r in res.values() if r[0] == 'sync'), nomatch=sum(1 for r in res.values() if r[0] == 'nomatch'),
@@ -939,7 +949,7 @@ def onedrive(cfg, RUN):
                    od_only=len([k for k in odf if k not in {r[1] for r in res.values() if r[1]}]), loose=len(root))
     if not RUN: emit(**summary); return
     how = cfg.get('od_copy', 'copy'); mark = cfg.get('od_mark', True) and how == 'copy'
-    log = open(os.path.join(REP, 'onedrive-log.csv'), 'a', newline='', encoding='utf-8'); lw = csv.writer(log)
+    log, lw = action_log(REP, 'Action-onedrive-log.csv', ['result', 'from', 'to', 'time', 'error'])
     emit(type='phase', name='Copying to OneDrive' if how == 'copy' else 'Preparing ToCopy', total=tocopy)
     n = copied = failed = 0
     for folder, (kind, target, missing) in sorted(res.items()):
@@ -954,7 +964,7 @@ def onedrive(cfg, RUN):
                 if os.path.getsize(dst) != os.path.getsize(cur): raise Exception('size differs after copy')
                 copied += 1; lw.writerow(['copied', cur, dst, time.strftime('%F %T')])
             except FileExistsError: lw.writerow(['already there, not replaced', cur, dst, time.strftime('%F %T')])
-            except Exception as ex: ok = False; failed += 1; lw.writerow(['FAILED', cur, dst, str(ex), time.strftime('%F %T')])
+            except Exception as ex: ok = False; failed += 1; lw.writerow(['FAILED', cur, dst, time.strftime('%F %T'), str(ex)])
             emit(type='progress', done=n, total=tocopy)
         if mark and kind in ('same', 'sync') and ok:
             pre = 'Same-' if kind == 'same' else 'Synced-'; cur = renames.get(folder, folder)
@@ -984,14 +994,14 @@ def review(cfg, RUN):
             day = d.strftime('%Y-%m-%d') if d else 'no date'
         groups[day].append(i)
     if RUN and cfg.get('review_map'):
-        log = open(os.path.join(REP, 'review-log.csv'), 'a', newline='', encoding='utf-8'); lw = csv.writer(log); moved = 0
+        log, lw = action_log(REP, 'Action-review-log.csv', ['result', 'from', 'to', 'time']); moved = 0
         for day, name in cfg['review_map'].items():
             name = name.strip().replace('/', '-')
             if not name or day not in groups: continue
             for i in groups[day]:
                 f = i['out'].split('/')[0]; cur = os.path.join(OUT, renames.get(f, f), os.path.basename(i['out']))
                 dst = os.path.join(OUT, name, os.path.basename(i['out']))
-                if os.path.exists(dst): lw.writerow(['skipped (name taken)', cur, dst]); continue
+                if os.path.exists(dst): lw.writerow(['skipped (name taken)', cur, dst, time.strftime('%F %T')]); continue
                 os.makedirs(os.path.dirname(dst), exist_ok=True); os.rename(cur, dst)
                 i['out'] = f'{name}/{os.path.basename(dst)}'; i.pop('out_now', None); moved += 1; lw.writerow(['moved', cur, dst, time.strftime('%F %T')])
         save_state(REP, st); emit(type='summary', step='review', mode='run', moved=moved); return
@@ -1004,7 +1014,7 @@ def review(cfg, RUN):
     emit(type='summary', step='review', mode='dry-run', groups=out, files=len(left),
          whatsapp=sum(1 for i in left if re.match(r'^IMG-\d{8}-WA', os.path.basename(i['out']), re.I)))
 
-STEPS = {'plan': plan, 'download': download, 'sort': sort, 'copy': copy, 'fixdates': fixdates, 'onedrive': onedrive, 'review': review}
+STEPS = {'plan': plan, 'download': download, 'move': sort, 'sort': sort, 'copy': copy, 'fixdates': fixdates, 'onedrive': onedrive, 'review': review}
 
 if __name__ == '__main__':
     try:
@@ -1055,12 +1065,12 @@ const SPEC = {
       {k:'dl_retry', t:'seg', label:'If a download fails or the file is incomplete', opts:[['yes','Retry once, then list it'],['no','Don’t retry']], help:'Every file is checked: a photo must end with its end-of-image marker, a video must have its index.'},
       {k:'dl_pause', t:'seg', label:'Pause between items', opts:[['5','5 s'],['10','10 s']]},
       {t:'html', html:'<p class="help"><b>When finished</b> the browser closes and its login and cookies are cleared.</p>'}]],
-  sortcopy: [
-    ['Sort “Photos from YYYY” into albums',
-      {k:'sort_mode', t:'seg', label:'Sort when the photo sits', opts:[['both','Between album photos, or close to one'],['high','Only between album photos'],['none','Don’t sort']], help:'Uses camera numbers (DSC05865 between DSC05864 and DSC05866) and the time in the name.'}],
+  movecopy: [
+    ['Move “Photos from YYYY” photos into albums',
+      {k:'sort_mode', t:'seg', label:'Move when the photo sits', opts:[['both','Between album photos, or close to one'],['high','Only between album photos'],['none','Don’t move']], help:'Uses camera numbers (DSC05865 between DSC05864 and DSC05866) and the time in the name.'}],
     ['Copy to Output',
       {k:'clash', t:'seg', label:'Same name already in the album, different photo', opts:[['copy_prefix','Keep both, add “Copy-”'],['keep_bigger','Keep the bigger one']]},
-      {t:'html', html:'<p class="help"><b>An identical copy</b> already in the album is copied once only. Originals in the Takeout are never renamed or changed. Every file not copied is listed in Report/not-copied.csv with the reason.</p>'}]],
+      {t:'html', html:'<p class="help"><b>An identical copy</b> already in the album is copied once only. Originals in the Takeout are never renamed or changed. Every file not copied is listed in Report/Plan-not-copied.csv with the reason.</p>'}]],
   fixdates: [
     ['Dates',
       {t:'html', html:'<p class="help" id="tzNote"></p>'},
@@ -1105,28 +1115,28 @@ function syncInputs() {
 /* ---------- steps ---------- */
 const STEPS = {
   plan: { n:'1', nav:'Plan', short:'Scan the Takeout, pair photos with their json, find duplicates', title:'1 · Plan what goes where', lead:'Reads the Takeout and decides, for every file, where it goes. Nothing is copied yet.', engine:['plan'], runLabel:'Run: save this plan',
-    result: s => ({ rows: [['Keep', s.keep, `${nf(s.videos)} videos, ${nf(s.folders)} folders`, '--out'], ['Duplicates', s.duplicates, 'not copied, listed', '--dup'], ['Not exported', s.missing, 'for step 2', '--dl'], ['No json', s.no_json, 'dated in step 4', '--ink'], ['Left alone', s.left, 'not photos or videos', '--dup']],
-      flags: s.flags, note: s.mode === 'run' ? 'Plan saved. Next: 2 · Download, or 3 · Sort & Copy.' : `${nf(s.files_found)} files read. Report/plan.csv lists every file and why. Run saves the plan.` }) },
-  download: { n:'2', nav:'Download', short:'Get the photos Google didn’t export', title:'2 · Download what Google left out', lead:'Optional. Uses the link in each json; you log in once.', engine:['download'], runLabel:'Open browser', off: () => V.want_download !== 'yes', offWhy:'You chose “No, just list them” on Setup. The list is in Report/not-copied.csv.',
-    result: s => s.mode === 'run' ? { rows: [['Downloaded', s.downloaded, 'checked, ready for step 3', '--out'], ['Retried', s.retried, 'second attempt', '--dl'], ['Failed', s.failed, 'listed with their link', '--err']], note: s.failed ? 'Failed ones are in Report/download-log.csv with their link. Run again to retry them.' : 'All done. The browser’s login and cookies were cleared.' }
-      : { rows: [['To download', s.todo, `${nf(s.photos)} photos, ${nf(s.videos)} videos`, '--dl']], big: s.todo ? [[hm(s.est_normal), 'normal'], [hm(s.est_worst), 'if many need a retry']] : null, note: s.nothing_to_do ? 'Nothing to download.' : 'Photos go straight from Google to this computer. Stop any time; a new run skips what’s done.' } },
-  sortcopy: { n:'3', nav:'Sort & Copy', short:'Sort year-folder photos into albums, copy to Output', title:'3 · Sort and copy into Output', lead:'Places year-folder photos in their albums, then copies everything into one flat Output folder.', engine:['sort','copy'], runLabel:'Run: sort and copy',
-    result: (s, c) => ({ rows: [['Sorted', s.sorted, `${nf(s.high)} sure, ${nf(s.medium)} close`, '--out'], ['Stay in year', s.stays, `${nf(s.whatsapp)} WhatsApp`, '--dup'], [c.mode === 'run' ? 'Copied' : 'To copy', c.mode === 'run' ? c.copied : c.to_copy, c.mode === 'run' ? `${nf(c.errors)} errors` : `${gb(c.bytes)} into ${nf(c.folders)} folders`, '--out'], ['Not copied', c.not_copied, 'listed with the reason', '--dup']],
-      note: c.mode === 'run' ? (c.errors ? 'Some copies failed (Report/copy-log.csv). Run again to retry.' : 'Every copy checked byte for byte. Next: 4 · Fix Date.') : 'Report/sorted.csv and not-copied.csv list every decision.' }) },
+    result: s => ({ rows: [['Total files', s.total_files, 'in the Takeout, json not counted', '--ink'], ['Keep', s.keep, `${nf(s.videos)} videos, ${nf(s.folders)} folders`, '--out'], ['In YYYY folders', s.in_year, 'of Keep, for step 3', '--out'], ['Duplicates', s.duplicates, 'not copied, listed', '--dup'], ['Left alone', s.left, 'not photos or videos', '--dup'], ['Not exported', s.missing, 'json only, for step 2', '--dl'], ['No json', s.no_json, 'of Keep, dated in step 4', '--ink']],
+      flags: s.flags, note: s.mode === 'run' ? 'Plan saved. Next: 2 · Download, or 3 · Move & Copy.' : `${nf(s.files_found)} files read, json included. Report/Plan-files.csv lists every file and why. Run saves the plan.` }) },
+  download: { n:'2', nav:'Download', short:'Get the photos Google didn’t export', title:'2 · Download what Google left out', lead:'Optional. Uses the link in each json; you log in once.', engine:['download'], runLabel:'Open browser', off: () => V.want_download !== 'yes', offWhy:'You chose “No, just list them” on Setup. The list is in Report/Plan-not-copied.csv.',
+    result: s => s.nothing_to_do ? { rows: [['To download', 0, 'Google exported every photo', '--dl']], note: 'Nothing to download, so the browser isn’t needed. Next: 3 · Move & Copy.' } : s.mode === 'run' ? { rows: [['Downloaded', s.downloaded, 'checked, ready for step 3', '--out'], ['Retried', s.retried, 'second attempt', '--dl'], ['Failed', s.failed, 'listed with their link', '--err']], note: s.failed ? 'Failed ones are in Report/Action-download-log.csv with their link. Run again to retry them.' : 'All done. The browser’s login and cookies were cleared.' }
+      : { rows: [['To download', s.todo, `${nf(s.photos)} photos, ${nf(s.videos)} videos`, '--dl']], big: s.todo ? [[hm(s.est_normal), 'normal'], [hm(s.est_worst), 'if many need a retry']] : null, note: 'Run opens the browser straight away. Photos go straight from Google to this computer. Stop any time; a new run skips what’s done.' } },
+  movecopy: { n:'3', nav:'Move & Copy', short:'Move year-folder photos into albums, copy to Output', title:'3 · Move and copy into Output', lead:'Moves year-folder photos into their albums, then copies everything into one flat Output folder.', engine:['move','copy'], runLabel:'Run: move and copy',
+    result: (s, c) => ({ rows: [['Moved to albums', s.sorted, `${nf(s.high)} sure, ${nf(s.medium)} close`, '--out', `${nf(s.sorted)} of ${nf(s.year_total)}`], ['Stay in year', s.stays, `${nf(s.whatsapp)} WhatsApp`, '--dup', `${nf(s.stays)} of ${nf(s.year_total)}`], [c.mode === 'run' ? 'Copied' : 'To copy', c.mode === 'run' ? c.copied : c.to_copy, c.mode === 'run' ? `${nf(c.errors)} errors` : `${gb(c.bytes)} into ${nf(c.folders)} folders`, '--out', `${nf(c.mode === 'run' ? c.copied : c.to_copy)} of ${nf(c.keep)}`], ['Not copied', c.not_copied, 'listed with the reason', '--dup']],
+      note: c.mode === 'run' ? (c.errors ? 'Some copies failed (Report/Action-copy-log.csv). Run again to retry.' : 'Every copy checked byte for byte. Next: 4 · Fix Date.') : 'Report/Plan-move.csv and Plan-not-copied.csv list every decision.' }) },
   fixdates: { n:'4', nav:'Fix Date', short:'Write each photo’s date into the file', title:'4 · Update image date and location from json', lead:'One pass for every photo and video, including the downloaded ones.', engine:['fixdates'], runLabel:'Run: write dates', needsEt: true,
     result: s => ({ rows: s.mode === 'run' ? [['From json', s.from_json, 'Google’s date taken', '--out'], ['Name/camera', s.no_json, 'no json', '--ink'], ['Videos', s.videos, 'UTC header', '--out'], ['Sidecar', s.sidecars, 'old formats: .xmp', '--dl'], ['Problems', s.errors, 'kept as they are', '--err']]
-        : [['To date', s.todo, 'photos and videos', '--out'], ['From json', s.from_json, 'Google’s date taken', '--out'], ['Name/camera', s.no_json, 'no json', '--ink'], ['Videos', s.videos, 'UTC header', '--out']],
+        : [['To date', s.todo, 'photos and videos', '--out', `${nf(s.todo)} of ${nf(s.copied)}`], ['From json', s.from_json, 'Google’s date taken', '--out'], ['Name/camera', s.no_json, 'no json', '--ink'], ['Videos', s.videos, 'UTC header', '--out']],
       extra: s.mode === 'run' ? [s.sample_checked && `Sample check: ${nf(s.sample_correct)} of ${nf(s.sample_checked)} dates match the json`, s.renamed && `${nf(s.renamed)} extensions fixed`, ...Object.entries(s.sources || {}).map(([k, v]) => `${nf(v)} dated: ${k}`)] : [],
-      note: s.nothing_to_do ? 'Nothing to do: every copied file is already dated.' : s.mode === 'run' ? 'Report/dates.csv lists each file and where its date came from.' : 'Json files stay in the Takeout; only photos and videos are in Output.' }) },
+      note: s.nothing_to_do ? 'Nothing to do: every copied file is already dated.' : s.mode === 'run' ? 'Report/Action-dates.csv lists each file and where its date came from.' : 'Json files stay in the Takeout; only photos and videos are in Output.' }) },
   onedrive: { n:'5', nav:'OneDrive', short:'Compare and copy what’s missing', title:'5 · Compare with OneDrive', lead:'Optional. Finds what OneDrive already has and copies only what’s missing.', engine:['onedrive'], runLabel:'Run: copy what’s missing', off: () => V.want_onedrive !== 'yes', offWhy:'You chose not to compare with OneDrive on Setup.',
     result: s => ({ rows: [['Already there', s.already, `${nf(s.same)} folders → Same-`, '--out'], [s.mode === 'run' ? 'Copied' : 'To copy', s.mode === 'run' ? s.copied : s.to_copy, `${nf(s.sync)} folders → Synced-`, '--dl'], ['No folder', s.nomatch, 'folders, for Review', '--dup'], ['Only in OneDrive', s.od_only, 'folders, left alone', '--ink']],
-      extra: [s.different && `${nf(s.different)} files with the same name but a different picture: not replaced (Report/onedrive.csv)`, s.loose && `${nf(s.loose)} loose files at the top of Pictures`, s.failed && `${nf(s.failed)} copies failed: run again to retry`],
-      note: 'Report/onedrive.csv lists every match.' }) },
+      extra: [s.different && `${nf(s.different)} files with the same name but a different picture: not replaced (Report/Plan-onedrive.csv)`, s.loose && `${nf(s.loose)} loose files at the top of Pictures`, s.failed && `${nf(s.failed)} copies failed: run again to retry`],
+      note: s.mode === 'run' ? 'Report/Action-onedrive-log.csv lists every copy and folder mark.' : 'Report/Plan-onedrive.csv lists every match.' }) },
   review: { n:'', nav:'Review', short:'Group what’s left by date', title:'Review what’s left', lead:'Suggests folders for photos that didn’t fit an album. Type a folder name to group a day; leave it blank to keep the day in its year folder.', engine:['review'], runLabel:'Create folders',
-    result: s => s.mode === 'run' ? { rows: [['Moved', s.moved, 'into the new folders', '--out']], note: 'Done. Report/review-log.csv lists every move. New folders are in Output only.' }
+    result: s => s.mode === 'run' ? { rows: [['Moved', s.moved, 'into the new folders', '--out']], note: 'Done. Report/Action-review-log.csv lists every move. New folders are in Output only.' }
       : { rows: [['Left', s.files, `${nf(s.groups.length)} days`, '--dup'], ['WhatsApp', s.whatsapp, 'day from the name', '--dup']], note: 'Nothing moves until you name a folder and press Create folders.' } }
 };
-const ORDER = ['setup', 'plan', 'download', 'sortcopy', 'fixdates', 'onedrive', 'review', 'guide'];
+const ORDER = ['setup', 'plan', 'download', 'movecopy', 'fixdates', 'onedrive', 'review', 'guide'];
 $('#nav').innerHTML = ORDER.map(t => { const S = STEPS[t]; const l = S ? (S.n ? `${S.n} · ${S.nav}` : S.nav) : { setup:'Setup', guide:'Guide' }[t];
   return `<a href="#${t}" data-tab="${t}">${esc(l)}<span class="tick" hidden> ✓</span></a>`; }).join('');
 $('#stepList').innerHTML = Object.entries(STEPS).map(([t, S]) => `<li data-li="${t}"><b>${esc(S.nav)}</b><span>${esc(S.short)}</span></li>`).join('');
@@ -1144,7 +1154,7 @@ for (const [t, S] of Object.entries(STEPS)) {
   </div></aside></div>`;
 }
 $$('form').forEach(f => { f.addEventListener('submit', e => e.preventDefault());
-  f.addEventListener('input', e => { const i = e.target; if (!i.name) return; V[i.name] = i.value.trim(); save(); syncInputs(); }); });
+  f.addEventListener('input', e => { const i = e.target; if (!i.name) return; V[i.name] = i.value.trim(); save(); syncInputs(); if (i.name === 'want_download' && py) { checkPw(); autoPw(); } }); });
 const R = (t, n) => $(`[data-r="${n}"]`, STEPS[t].sec);
 const setStatus = (t, txt, cls = '') => { const el = R(t, 'phase'); el.textContent = txt; el.className = 'status ' + cls; };
 function applyEnabled() {
@@ -1166,7 +1176,7 @@ function drawPanel(t, title, r) {
   const max = Math.max(1, ...r.rows.map(x => x[1] || 0));
   R(t, 'big').innerHTML = r.big ? `<div class="big">${r.big.map(([a, b]) => `<div><b>${esc(a)}</b><span>${esc(b)}</span></div>`).join('')}</div>` : '';
   R(t, 'trayTitle').textContent = title;
-  R(t, 'trays').innerHTML = r.rows.map(([n, v, sub, col]) => `<div class="tray"><b>${esc(n)}</b><div class="bar"><i style="width:${((v || 0) / max * 100).toFixed(1)}%;background:var(${col})"></i></div><span>${nf(v)}<small>${esc(sub)}</small></span></div>`).join('');
+  R(t, 'trays').innerHTML = r.rows.map(([n, v, sub, col, disp]) => `<div class="tray"><b>${esc(n)}</b><div class="bar"><i style="width:${((v || 0) / max * 100).toFixed(1)}%;background:var(${col})"></i></div><span>${disp ? esc(disp) : nf(v)}<small>${esc(sub)}</small></span></div>`).join('');
   const items = [...(r.extra || []).filter(Boolean), ...Object.entries(r.flags || {}).map(([k, v]) => nf(v) + ' ' + k)];
   R(t, 'flags').innerHTML = items.length ? `<h3>Worth a look</h3><ul class="flags">${items.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
   R(t, 'note').textContent = r.note || ''; R(t, 'note').hidden = !r.note;
@@ -1185,7 +1195,7 @@ function config() { const b = k => V[k] === 'yes', n = (k, d) => Math.max(1, par
   return { takeout_dir: abs(V.takeout_dir), dest_dir: abs(V.dest_dir), timezone: V.timezone, onedrive_dir: abs(V.onedrive_dir), exiftool: abs(V.exiftool),
     include_videos: b('include_videos'), duplicate_rule: V.duplicate_rule, album_priority: b('album_priority'), multi_album: V.multi_album, cross_folder_match: b('cross_folder_match'), title_match: b('title_match'),
     dl_photo_wait: V.dl_wait === 'custom' ? n('dl_photo_wait', 10) : 10, dl_video_wait: V.dl_wait === 'custom' ? n('dl_video_wait', 300) : 300, dl_retry: b('dl_retry'), dl_pause: +V.dl_pause || 5,
-    sort_mode: V.sort_mode, clash: V.clash, date_chain: V.date_chain, skip_zero_gps: b('skip_zero_gps'), fix_extensions: b('fix_extensions'),
+    move_mode: V.sort_mode, clash: V.clash, date_chain: V.date_chain, skip_zero_gps: b('skip_zero_gps'), fix_extensions: b('fix_extensions'),
     od_match: V.od_match, od_loose: b('od_loose'), od_copy: V.od_copy, od_mark: b('od_mark') && V.od_copy === 'copy' }; }
 const checkCfg = c => !c.takeout_dir ? 'Choose the Google Takeout folder on Setup first.' : !c.dest_dir ? 'Choose a Result folder on Setup first.' : '';
 
@@ -1217,16 +1227,18 @@ async function ready() {
   const cands = isWin ? [['py', ['-3']], ['python', []]] : [['python3', []], ['/opt/homebrew/bin/python3', []], ['/usr/local/bin/python3', []], ['/usr/bin/python3', []]];
   for (const [cmd, pre] of cands) {
     const r = await desktop.childProcess.exec(`"${cmd}" ${pre.join(' ')} -c "import sys,zoneinfo;print(sys.version.split()[0])"`, { timeout: 20000 }).catch(() => null);
-    if (r && r.code === 0) { py = { cmd, pre }; $('#pyStatus').textContent = `Python ${r.stdout.trim()} found.`; await findExiftool(true); await checkPw(); await loadDone(); return true; }
+    if (r && r.code === 0) { py = { cmd, pre }; $("#pyStatus").textContent = `Python ${r.stdout.trim()} found (${cmd}).`; await findExiftool(true); await autoPw(); if (V.want_download !== 'yes') checkPw(); await loadDone(); return true; }
   }
   $('#pyStatus').textContent = 'Python 3.9 or newer not found. Install it from python.org, then reopen the app.'; return false;
 }
 async function ensure() { if (!desktop?.fs) return false; try { await desktop.permissions.request(['full-access']); } catch (e) {} return ready(); }
 async function etVersion(p) { const r = await desktop.childProcess.exec(`"${abs(p)}" -ver`, { timeout: 20000 }).catch(() => null); return r && r.code === 0 ? r.stdout.trim() : ''; }
 async function findExiftool(scan) {
-  for (const p of [V.exiftool, ...(scan ? ['~/.takeout-onedrive/exiftool/exiftool', '/opt/homebrew/bin/exiftool', '/usr/local/bin/exiftool', 'exiftool'] : [])]) {
+  let known = '';   // the ExifTool start.command found or installed, if any
+  try { known = JSON.parse(await desktop.fs.readFile(TT() + '/tools.json', 'utf8')).exiftool || ''; } catch (e) {}
+  for (const p of [V.exiftool, ...(scan ? [known, '~/.takeout-onedrive/exiftool/exiftool', '/opt/homebrew/bin/exiftool', '/usr/local/bin/exiftool', '/opt/local/bin/exiftool', 'exiftool'] : [])]) {
     const v = p && await etVersion(p);
-    if (v) { etOk = true; if (p !== V.exiftool) { V.exiftool = p; save(); syncInputs(); } $('#etStatus').textContent = `ExifTool ${v} found.`; return true; } }
+    if (v) { etOk = true; if (p !== V.exiftool) { V.exiftool = tilde(p); save(); syncInputs(); } $('#etStatus').textContent = `ExifTool ${v} found (${tilde(abs(p))}).`; $('#etInstall').hidden = true; return true; } }
   etOk = false; $('#etStatus').textContent = 'ExifTool not found. Press Install, or set its path on 4 · Fix Date.'; return false;
 }
 $('#etFind').onclick = async () => { if (await ensure()) findExiftool(true); };
@@ -1236,21 +1248,32 @@ $('#etInstall').onclick = async () => { if (!(await ensure())) return;
     const r = await desktop.childProcess.exec(`V=$(curl -fsSL https://exiftool.org/ver.txt) && mkdir -p "${dir}" && curl -fsSL -o "${TT()}/exiftool-$V.tar.gz" "https://exiftool.org/Image-ExifTool-$V.tar.gz" && tar -xzf "${TT()}/exiftool-$V.tar.gz" -C "${dir}" --strip-components 1`, { timeout: 300000 }).catch(e => ({ code: 1, stderr: e.message }));
     if (r.code !== 0) { $('#etStatus').textContent = 'Install failed: ' + (r.stderr || '').trim().split('\n').pop(); return; } }
   V.exiftool = '~/.takeout-onedrive/exiftool/exiftool'; save(); syncInputs(); findExiftool(false); };
+let pwOk = false, pwBusy = null;
 async function checkPw() {
-  const ok = await desktop.fs.exists(vpy()).catch(() => false) && (await desktop.childProcess.exec(`"${vpy()}" -c "import playwright"`, { timeout: 30000 }).catch(() => ({ code: 1 }))).code === 0;
-  $('#pwStatus').textContent = ok ? 'Download helper installed.' : 'Download helper not installed (needed for 2 · Download).'; return ok; }
-$('#pwInstall').onclick = async () => { if (!(await ensure())) return; const b = $('#pwInstall'); b.disabled = true;
-  const step = async (msg, cmd) => { $('#pwStatus').textContent = msg; const r = await desktop.childProcess.exec(cmd, { timeout: 900000 }).catch(e => ({ code: 1, stderr: e.message }));
-    if (r.code !== 0) throw new Error((r.stderr || r.stdout || '').trim().split('\n').pop()); };
-  try {
-    await desktop.fs.mkdir(TT(), { recursive: true });
-    if (!(await desktop.fs.exists(vpy()).catch(() => false))) await step('Making a private Python for downloads…', `"${py.cmd}" ${py.pre.join(' ')} -m venv "${TT()}/venv"`);
-    await step('Installing Playwright…', `"${vpy()}" -m pip install --quiet playwright`);
-    const chrome = !isWin && await desktop.fs.exists('/Applications/Google Chrome.app').catch(() => false);
-    if (!chrome) await step('Installing its browser…', `"${vpy()}" -m playwright install chromium`);
-    await checkPw();
-  } catch (e) { $('#pwStatus').textContent = 'Install failed: ' + e.message; }
-  b.disabled = false; };
+  pwOk = await desktop.fs.exists(vpy()).catch(() => false) && (await desktop.childProcess.exec(`"${vpy()}" -c "import playwright"`, { timeout: 30000 }).catch(() => ({ code: 1 }))).code === 0;
+  $('#pwStatus').textContent = pwOk ? 'Download helper installed.' : V.want_download === 'yes' ? 'Download helper not installed yet.' : 'Download helper: not needed (downloads are off).';
+  $('#pwInstall').hidden = pwOk; return pwOk; }
+// Installs the download helper (a private Python with Playwright) by itself when downloads are on; the button is a fallback.
+function installPw() {
+  if (pwBusy) return pwBusy;
+  pwBusy = (async () => {
+    const b = $('#pwInstall'); b.disabled = true;
+    const step = async (msg, cmd) => { $('#pwStatus').textContent = msg; const r = await desktop.childProcess.exec(cmd, { timeout: 900000 }).catch(e => ({ code: 1, stderr: e.message }));
+      if (r.code !== 0) { const L = (r.stderr || r.stdout || '').trim().split('\n').map(x => x.trim()).filter(x => x && !x.startsWith('at ')); throw new Error(L.find(x => /error/i.test(x)) || L.pop() || 'unknown error'); } };
+    try {
+      await desktop.fs.mkdir(TT(), { recursive: true });
+      if (!(await desktop.fs.exists(vpy()).catch(() => false))) await step('Installing the download helper: making a private Python…', `"${py.cmd}" ${py.pre.join(' ')} -m venv "${TT()}/venv"`);
+      await step('Installing the download helper: Playwright…', `"${vpy()}" -m pip install --quiet --disable-pip-version-check playwright`);
+      const chrome = !isWin && await desktop.fs.exists('/Applications/Google Chrome.app').catch(() => false);
+      if (!chrome) await step('Installing the download helper: its browser…', `"${vpy()}" -m playwright install chromium`);
+      await checkPw();
+    } catch (e) { $('#pwStatus').textContent = 'Download helper install failed: ' + e.message; }
+    b.disabled = false; pwBusy = null; return pwOk;
+  })();
+  return pwBusy;
+}
+$('#pwInstall').onclick = async () => { if (await ensure()) installPw(); };
+const autoPw = async () => { if (py && V.want_download === 'yes' && !(await checkPw())) installPw(); };
 async function browse(id) { if (!(await ensure())) return;
   try { const cmd = isWin ? `powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.FolderBrowserDialog; if($f.ShowDialog() -eq 'OK'){$f.SelectedPath}"`
                           : `osascript -e 'POSIX path of (choose folder with prompt "Choose a folder")'`;
@@ -1260,7 +1283,7 @@ async function browse(id) { if (!(await ensure())) return;
 $$('[data-browse]').forEach(b => b.onclick = () => browse(b.dataset.browse));
 async function loadDone() {
   let done = {}; try { done = JSON.parse(await desktop.fs.readFile(abs(V.dest_dir) + '/Report/state.json', 'utf8')).done || {}; } catch (e) {}
-  const map = { plan: ['plan'], download: ['download'], sortcopy: ['copy'], fixdates: ['fixdates'], onedrive: ['onedrive'] };
+  const map = { plan: ['plan'], download: ['download'], movecopy: ['copy'], fixdates: ['fixdates'], onedrive: ['onedrive'] };
   for (const [t, ks] of Object.entries(map)) $(`nav a[data-tab="${t}"] .tick`).hidden = !ks.every(k => done[k]);
 }
 
@@ -1294,7 +1317,7 @@ function runEngine(t, step, run, extra = {}) {
 }
 async function startStep(t, run, extra) {
   const S = STEPS[t]; if (!(await ensure())) return null;
-  const problem = checkCfg(config()) || (S.needsEt && run && !etOk && !(await findExiftool(true)) ? 'ExifTool not found: install it on Setup.' : '') || (t === 'download' && run && !(await checkPw()) ? 'Install the download helper on Setup first.' : '');
+  const problem = checkCfg(config()) || (S.needsEt && run && !etOk && !(await findExiftool(true)) ? 'ExifTool not found: install it on Setup.' : '') || (t === 'download' && run && !(await checkPw()) && (setStatus(t, 'Installing the download helper first…'), !(await installPw())) ? 'The download helper couldn’t be installed. See Setup → Tools.' : '');
   if (problem) { setStatus(t, problem, 'bad'); return null; }
   lock(true, t); let res = [];
   for (const step of S.engine) { const s = await runEngine(t, step, run, extra); if (!s) { res = null; break; } res.push(s); }
@@ -1322,7 +1345,7 @@ $('[data-r="go"]').onclick = () => { R('download', 'go').disabled = true; setSta
 /* ---------- run all ---------- */
 let stopAll = false;
 $('#runAll').onclick = async () => { if (!(await ensure())) return; stopAll = false; $('#runAllStop').hidden = false;
-  const seq = ['plan', 'download', 'sortcopy', 'fixdates', 'onedrive'].filter(t => !STEPS[t].off?.());
+  const seq = ['plan', 'download', 'movecopy', 'fixdates', 'onedrive'].filter(t => !STEPS[t].off?.());
   let ok = true;
   for (const t of seq) { if (stopAll) { ok = false; break; }
     $('#runAllStatus').textContent = `Running ${STEPS[t].title}…`; $('#runAllStatus').className = 'status';
@@ -1337,7 +1360,7 @@ $('#runAllStop').onclick = () => { stopAll = true; current?.kill('SIGINT').catch
 const rowsOf = (sel, rows) => $(sel).innerHTML = rows.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join('')}</tr>`).join('');
 rowsOf('#stepRows', [['1 · Plan', 'Reads the Takeout, pairs photos with their json, finds duplicates and what Google didn’t export.', 'Run saves the plan in Report/state.json. Nothing else.'],
   ['2 · Download', 'Opens each missing photo’s link in a separate browser after your login and saves the original. Checks each file is complete.', 'Files in Result/.downloads. Browser login cleared at the end.'],
-  ['3 · Sort & Copy', 'Moves year-folder photos into their album when camera numbers or times say so, then copies everything into Output/<album>.', 'Copies into Output, each checked.'],
+  ['3 · Move & Copy', 'Moves year-folder photos into their album when camera numbers or times say so, then copies everything into Output/<album>.', 'Copies into Output, each checked.'],
   ['4 · Fix Date', 'Writes Google’s date taken (or the date from the name or camera) and location into each file in Output, with ExifTool.', 'Changes the copies in Output only.'],
   ['5 · OneDrive', 'Compares Output with OneDrive Pictures and copies only what’s missing; marks Output folders Same- or Synced-.', 'New files in OneDrive; Output folder names.'],
   ['Review', 'Groups photos still in year folders by day so you can name folders for them.', 'Moves files inside Output when you press Create folders.']]);
@@ -1345,10 +1368,11 @@ rowsOf('#outRows', [['Output/<album>', 'Your photos and videos, one flat folder 
   ['Report', 'Every decision and every action, as CSV files, plus state.json that lets steps carry on.', 'Keep it until you’re happy.'],
   ['.downloads', 'Photos fetched in step 2, before step 3 copies them into Output.', 'Delete yourself when finished.'],
   ['ToCopy/<folder>', 'Only if you chose “Put them in ToCopy” in step 5: what OneDrive is missing.', 'Copy into OneDrive yourself.']]);
-rowsOf('#repRows', [['plan.csv', 'Every Takeout file: keep, not copied or missing, and why.'], ['flags.csv', 'Cases worth a look: photos placed by date, json borrowed, same name different content.'],
-  ['left-in-place.csv', 'Files that aren’t photos or videos.'], ['download-log.csv', 'Each download with its link and result.'], ['sorted.csv', 'Each year-folder photo and the album it went to, with the reason.'],
-  ['not-copied.csv · copy-log.csv', 'Files not copied with the reason; every copy made.'], ['dates.csv · dates-log.csv', 'Where each date came from; every file written.'],
-  ['onedrive.csv · onedrive-log.csv', 'Every file compared with OneDrive; every copy and folder mark.'], ['review-log.csv', 'Every file moved into a new folder.']]);
+rowsOf('#repRows', [['Plan-files.csv', 'Every Takeout file: keep, not copied or missing, and why.'], ['Plan-flags.csv', 'Cases worth a look: photos placed by date, json borrowed, same name different content.'],
+  ['Plan-left-in-place.csv', 'Files that aren’t photos or videos.'], ['Plan-move.csv', 'Each year-folder photo and the album it moves to, with the reason.'],
+  ['Plan-not-copied.csv', 'Files not copied, with the reason and where the kept copy is.'], ['Plan-onedrive.csv', 'Every file compared with OneDrive.'],
+  ['Action-download-log.csv', 'Each download with its link and result.'], ['Action-copy-log.csv', 'Every copy made, with its checksum.'],
+  ['Action-dates.csv · Action-dates-log.csv', 'Where each date came from; every file written.'], ['Action-onedrive-log.csv', 'Every copy into OneDrive and folder mark.'], ['Action-review-log.csv', 'Every file moved into a new folder.']]);
 
 $$('section[data-view]').forEach(sec => { const h = document.createElement('div'); h.className = 'hero';
   [$(':scope > h1', sec), $(':scope > .lead', sec), $(':scope > .offnote', sec)].filter(Boolean).forEach(e => h.append(e)); sec.prepend(h); });
